@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""Latest headlines from Google News for the topics and searches you pick.
+A notification when new ones arrive, and an optional digest once a day.
+
+  news fetch          fetch now, write ~/.cache/omarchy/news.json and print it (never notifies)
+  news list           print the cached headlines
+  news auto           what the service runs every minute: fetch when due, notify about
+                      headlines not seen before, send the daily digest when due
+  news poll           fetch now and notify about new headlines (quiet hours etc. apply)
+  news daily          send the daily digest if it is due
+  news open <id|url>  open a headline in the browser and mark it read
+  news read <id|url>  mark a headline read
+  news readall        mark every headline read
+  news viewed         note that the panel was looked at (clears the bar count)
+  news panel          open the bar panel (a notification click); falls back to the newest story
+  news edit           create ~/.config/omarchy/news.json if missing and open it
+  news status         print what the notifier knows, for troubleshooting
+
+Settings: ~/.config/omarchy/news.json (see README.md). Missing keys use DEFAULTS.
+OMARCHY_NO_NOTIFY=1 prints notifications, and the URLs or panel it would open, to
+stderr instead.
+"""
+import fcntl, hashlib, json, os, re, subprocess, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/omarchy/news.json")
+CACHE = os.path.join(HOME, ".cache/omarchy/news.json")
+LOCK = os.path.join(HOME, ".cache/omarchy/news.lock")
+STATE_DIR = os.path.join(HOME, ".local/state/omarchy")
+SEEN = os.path.join(STATE_DIR, "news-seen.json")    # notifier: headlines seen, alerts sent, digest day
+READ = os.path.join(STATE_DIR, "news-read.json")    # panel: headlines opened, last look
+SELF = os.path.abspath(__file__)
+PLUGIN_ID = "techspawn.news"
+APP_NAME = "Headlines"   # not omarchy-action, so Do Not Disturb applies
+GLYPH = "\U000F0395"     # md-newspaper
+DRY = os.environ.get("OMARCHY_NO_NOTIFY") == "1"
+
+TOPICS = ("WORLD", "NATION", "BUSINESS", "TECHNOLOGY", "ENTERTAINMENT", "SPORTS", "SCIENCE", "HEALTH")
+DEFAULTS = {
+    "topics": ["TECHNOLOGY", "BUSINESS"],
+    "searches": [],
+    "region": "US",
+    "language": "en",
+    "everyMinutes": 15,
+    "perTopic": 12,
+    "maxAgeHours": 48,
+    "notify": True,
+    "notifySearchesOnly": False,
+    "maxPerHour": 2,
+    "quietHours": "22:00-08:00",
+    "quietWhenBusy": True,
+    "digest": True,
+    "time": "09:00",
+    "count": 5,
+}
+ALERT_MAX_AGE = 6 * 3600   # only stories published in the last 6 hours are worth a notification
+BATCH = 3                  # headlines listed in one notification
+LINE = 44                  # characters per headline line in a notification (the card is narrow)
+UA = "Mozilla/5.0 (X11; Linux x86_64)"
+
+
+# ---------- settings ----------
+
+def _num(v, default, lo, hi):
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _bool(v, default):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() not in ("false", "0", "no", "off", "")
+    return default if v is None else bool(v)
+
+
+def _strings(v):
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list):
+        return []
+    out = []
+    for x in v:
+        x = str(x).strip()
+        if x and x.lower() not in (o.lower() for o in out):
+            out.append(x)
+    return out
+
+
+def _hhmm(v):
+    m = re.fullmatch(r"\s*(\d{1,2}):?(\d{2})\s*", str(v or ""))
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            user = json.load(f)
+        if isinstance(user, dict):
+            s.update({k: v for k, v in user.items() if v is not None})
+    except (OSError, ValueError):
+        pass
+    s["topics"], s["searches"] = _strings(s["topics"]), _strings(s["searches"])
+    region = str(s["region"]).strip().upper()
+    s["region"] = region if re.fullmatch(r"[A-Z]{2}", region) else DEFAULTS["region"]
+    lang = str(s["language"]).strip()
+    s["language"] = lang if re.fullmatch(r"[A-Za-z]{2,3}", lang) else DEFAULTS["language"]
+    s["everyMinutes"] = _num(s["everyMinutes"], 15, 5, 1440)
+    s["perTopic"] = _num(s["perTopic"], 12, 1, 50)
+    s["maxAgeHours"] = _num(s["maxAgeHours"], 48, 6, 168)
+    s["maxPerHour"] = _num(s["maxPerHour"], 2, 0, 30)
+    s["count"] = _num(s["count"], 5, 1, 10)
+    for k in ("notify", "notifySearchesOnly", "quietWhenBusy", "digest"):
+        s[k] = _bool(s[k], DEFAULTS[k])
+    s["timeMin"] = _hhmm(s["time"])
+    if s["timeMin"] is None:
+        s["time"], s["timeMin"] = DEFAULTS["time"], _hhmm(DEFAULTS["time"])
+    q = s["quietHours"]
+    parts = q if isinstance(q, list) else re.split(r"\s*[-–]\s*", str(q or "").strip())
+    a, b = (_hhmm(parts[0]), _hhmm(parts[1])) if len(parts) == 2 else (None, None)
+    s["quiet"] = (a, b) if a is not None and b is not None and a != b else None
+    return s
+
+
+def feed_jobs(s):
+    """(kind, value, label) per feed. A topic name Google doesn't know is searched for instead."""
+    jobs, labels = [], set()
+    for t in s["topics"]:
+        job = ("topic", t.upper(), t.upper().title()) if t.upper() in TOPICS else ("search", t, t)
+        if job[2].lower() not in labels:
+            jobs.append(job); labels.add(job[2].lower())
+    for q in s["searches"]:
+        if q.lower() not in labels:
+            jobs.append(("search", q, q)); labels.add(q.lower())
+    return jobs
+
+
+# ---------- files ----------
+
+def load(path, default=None):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else ({} if default is None else default)
+    except (OSError, ValueError):
+        return {} if default is None else default
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".news-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o644)   # mkstemp makes it private; these are ordinary user files
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class locked:
+    """One fetch at a time: the service, every bar's panel and other callers
+    share the cache and the seen list. `wait=False` gives up when busy."""
+    def __init__(self, name="news.lock", wait=True):
+        self.path, self.wait, self.ok = os.path.join(os.path.dirname(LOCK), name), wait, False
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX if self.wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.ok = True
+        except BlockingIOError:
+            self.ok = False
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+# ---------- feeds ----------
+
+def feed_url(kind, value, s):
+    lang, region = s["language"].lower(), s["region"]
+    q = urllib.parse.urlencode({"hl": f"{lang}-{region}", "gl": region, "ceid": f"{region}:{lang}"})
+    if kind == "topic":
+        return f"https://news.google.com/rss/headlines/section/topic/{value}?{q}"
+    if not re.search(r"\bwhen:\d+[hdmy]\b", value):
+        value += f" when:{max(1, -(-s['maxAgeHours'] // 24))}d"
+    return f"https://news.google.com/rss/search?q={urllib.parse.quote(value)}&{q}"
+
+
+def query_terms(q):
+    """A Google-style search as ([alternatives that must each match], [excluded]).
+    Handles "exact phrases", OR, -exclusions; skips operators like when: and site:."""
+    groups, excluded, alt = [], [], False
+    for tok in re.findall(r'-?"[^"]*"|\S+', q):
+        if tok in ("OR", "|"):
+            alt = True
+            continue
+        if tok == "AND":
+            continue
+        neg = tok.startswith("-") and len(tok) > 1
+        tok = tok[1:] if neg else tok
+        if not tok.startswith('"') and re.match(r"^[a-z_]+:", tok, re.I):
+            alt = False
+            continue
+        phrase = " ".join(tok.strip('"').split())
+        if not phrase:
+            continue
+        if neg:
+            excluded.append(phrase)
+        elif alt and groups:
+            groups[-1].append(phrase)
+        else:
+            groups.append([phrase])
+        alt = False
+    return groups, excluded
+
+
+def has_phrase(text, phrase):
+    """Whole-word, case-insensitive: "AI" matches "AI chips", not "said" or "Taiwan"."""
+    pat = r"\s+".join(re.escape(w) for w in phrase.split())
+    return re.search(r"(?<![^\W_])" + pat + r"(?![^\W_])", text, re.I) is not None
+
+
+def matches(title, groups, excluded):
+    return all(any(has_phrase(title, p) for p in g) for g in groups) and not any(has_phrase(title, p) for p in excluded)
+
+
+def pubdate(text):
+    try:
+        d = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return 0
+    if d.tzinfo is None:   # RFC 2822 "-0000": UTC with no zone claimed, not local time
+        d = d.replace(tzinfo=timezone.utc)
+    return min(int(d.timestamp()), int(time.time()))
+
+
+def fetch_feed(job, s):
+    """(items or None when the feed could not be read, error)."""
+    kind, value, label = job
+    try:
+        req = urllib.request.Request(feed_url(kind, value, s), headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            root = ET.fromstring(r.read())
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code}"
+    except (urllib.error.URLError, OSError):
+        return None, "offline"
+    except ET.ParseError:
+        return None, "unreadable feed"
+    except Exception as e:  # http.client oddities, truncated reads
+        return None, type(e).__name__
+    groups, excluded = query_terms(value) if kind == "search" else ([], [])
+    items = []
+    for it in root.iter("item"):
+        title, source = (it.findtext("title") or "").strip(), (it.findtext("source") or "").strip()
+        if source and title.endswith(" - " + source):
+            title = title[: -len(source) - 3].rstrip()
+        url = (it.findtext("link") or "").strip()
+        if not title or not url.startswith(("https://", "http://")):
+            continue
+        # Google's search is loose; keep only stories whose headline has the words.
+        if kind == "search" and not matches(title, groups, excluded):
+            continue
+        items.append({"title": title, "source": source, "url": url, "at": pubdate(it.findtext("pubDate")),
+                      "topic": label, "kind": kind})
+    return items, ""
+
+
+# ---------- duplicates ----------
+
+STOP = set("""a an and are as at be been but by can could did do does for from had has have how in into is it
+its just more most new no not now of off on or out over says say said than that the their them then there these
+they this to up was we were what when where which who why will with would you your after amid about vs via""".split())
+
+
+DATES = set("january february march april may june july august september october november december jan feb mar apr jun "
+            "jul aug sep sept oct nov dec monday tuesday wednesday thursday friday saturday sunday today".split())
+
+
+def words(title):
+    """Headline words that say what the story is about: no filler, dates or years; plural folded."""
+    out = set()
+    for w in re.findall(r"[^\W_]+", title.lower()):
+        if w in STOP or w in DATES or re.fullmatch(r"(19|20)\d\d", w) or (len(w) < 2 and not w.isdigit()):
+            continue
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        out.add(w)
+    return out
+
+
+def similar(a, b):
+    """The same story from another outlet: most of the shorter headline's words appear in the other."""
+    small = min(len(a), len(b))
+    common = len(a & b)
+    return small > 0 and common >= 3 and common >= 0.6 * small
+
+
+def title_key(title):
+    return " ".join(re.findall(r"[^\W_]+", title.lower()))[:200]
+
+
+def short_hash(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
+
+
+def merge(feeds, s, now):
+    """Searches first (they are what you asked for), then topics; newest first
+    in each, at most perTopic each, nothing older than maxAgeHours, and one
+    copy of each story."""
+    max_age = s["maxAgeHours"] * 3600
+    kept, kept_words, urls = [], [], set()
+    for kind, label, items in sorted(feeds, key=lambda f: f[0] != "search"):
+        n = 0
+        for it in sorted(items, key=lambda i: -i.get("at", 0)):
+            if n >= s["perTopic"]:
+                break
+            if it.get("at") and now - it["at"] > max_age:
+                continue
+            w = words(it["title"])
+            if it["url"] in urls or any(similar(w, k) for k in kept_words):
+                continue
+            it = {k: it[k] for k in ("title", "source", "url", "at", "topic", "kind") if k in it}
+            it["topic"], it["kind"] = label, kind
+            kept.append(it); kept_words.append(w); urls.add(it["url"]); n += 1
+    kept.sort(key=lambda i: -i.get("at", 0))
+    return kept
+
+
+# ---------- seen list ----------
+
+def mark_seen(items, st, now, topics, keep_hours):
+    """Give each item an id and the time it was first seen; return the ones never
+    seen before. The first run, and a topic you just added, are taken in silently."""
+    seen = st.get("seen") if isinstance(st.get("seen"), dict) else {}
+    seen = {k: v for k, v in seen.items() if isinstance(v, dict) and isinstance(v.get("t"), (int, float))}
+    seeded = bool(st.get("seeded"))
+    known = set(st.get("feeds") or [])
+    by_url = {v.get("u"): k for k, v in seen.items()}
+    recent = [(k, words(v.get("w", ""))) for k, v in seen.items() if now - v.get("t", 0) < 3 * 86400]
+    new = []
+    for it in items:
+        key, uh = title_key(it["title"]), short_hash(it["url"])
+        it["id"] = short_hash(key)
+        hit = key if key in seen else by_url.get(uh)
+        if hit is None:
+            w = words(it["title"])
+            hit = next((k for k, kw in recent if similar(w, kw)), None)
+        if hit is not None:
+            it["seen"] = seen[hit]["t"]
+            seen.setdefault(key, {"t": it["seen"], "u": uh, "w": it["title"]})
+            continue
+        seen[key] = {"t": now, "u": uh, "w": it["title"]}
+        it["seen"] = now
+        if seeded and it["topic"].lower() in known:
+            new.append(it)
+    # Forget what can't come back (older than maxAgeHours, plus a day); keep the current ones.
+    current = {title_key(i["title"]) for i in items}
+    keep = sorted(((k, v) for k, v in seen.items() if k in current or now - v.get("t", 0) < keep_hours * 3600),
+                  key=lambda kv: -kv[1].get("t", 0))[:4000]
+    st["seen"] = dict(keep)
+    st["feeds"] = sorted(known | {t.lower() for t in topics})
+    if not seeded:
+        st["seeded"] = now
+    return new
+
+
+# ---------- fetching ----------
+
+def fetch(s, st):
+    """Fetch every feed, write the cache, update the seen list in `st`.
+    Returns (cache data, headlines not seen before). Call with the lock held."""
+    jobs = feed_jobs(s)
+    prev = load(CACHE)
+    now = int(time.time())
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda j: fetch_feed(j, s), jobs))
+    failed = [job[2] for job, (items, _) in zip(jobs, results) if items is None]
+    error = ", ".join(sorted({err for items, err in results if items is None}))
+    labels = [job[2] for job in jobs]
+    if jobs and len(failed) == len(jobs):
+        # Nothing came back (offline?): keep the last headlines, note the error.
+        data = dict(prev) if prev.get("items") else {"at": 0, "date": "", "items": []}
+        data.update(error=error or "offline", failed=failed, tried=now, topics=labels, every=s["everyMinutes"])
+        st["failures"] = int(st.get("failures", 0)) + 1
+        st["tried"] = now
+        save(CACHE, data)
+        return data, []
+    feeds = []
+    for (kind, value, label), (items, _) in zip(jobs, results):
+        if items is None:   # keep what this feed had last time
+            items = [i for i in prev.get("items", []) if i.get("topic") == label]
+        feeds.append((kind, label, items))
+    items = merge(feeds, s, now)
+    new = mark_seen(items, st, now, labels, s["maxAgeHours"] + 24)
+    st["failures"], st["tried"] = 0, now
+    data = {"at": now, "date": time.strftime("%Y-%m-%d", time.localtime(now)), "items": items,
+            "topics": labels, "region": s["region"], "every": s["everyMinutes"], "error": error, "failed": failed,
+            "tried": now}
+    if st.get("seeded") == now:
+        # First run: what is there now counts as read, so the panel starts clean.
+        # Written before the cache, so the bar never counts these as new.
+        with locked("news-read.lock"):
+            r = load(READ)
+            r.setdefault("readBefore", now)
+            r.setdefault("viewedAt", now)
+            save(READ, r)
+        if s["timeMin"] <= minute_of_day():
+            st["digest"] = time.strftime("%Y-%m-%d")   # first digest tomorrow, not on install
+    save(CACHE, data)
+    return data, new
+
+
+def fetch_due(s, st, now):
+    cache = load(CACHE)
+    if not cache.get("at") or cache["at"] > now:
+        last = 0 if not st.get("failures") else int(st.get("tried", 0))
+    else:
+        last = int(cache["at"])
+    if [t.lower() for t in cache.get("topics", [])] != [j[2].lower() for j in feed_jobs(s)]:
+        return True    # settings changed
+    every = s["everyMinutes"] * 60
+    if st.get("failures"):
+        # Offline: retry after 2, 4, 8... minutes, never slower than everyMinutes.
+        every = min(every, 120 * 2 ** min(int(st["failures"]) - 1, 6))
+        last = max(last, int(st.get("tried", 0)))
+    return now - last >= every - 20
+
+
+# ---------- notifications ----------
+
+def minute_of_day(t=None):
+    lt = time.localtime(t)
+    return lt.tm_hour * 60 + lt.tm_min
+
+
+def in_quiet(s, t=None):
+    if not s["quiet"]:
+        return False
+    a, b, m = s["quiet"][0], s["quiet"][1], minute_of_day(t)
+    return a <= m < b if a < b else (m >= a or m < b)
+
+
+def busy():
+    """In a meeting or sharing the screen, judged by window titles."""
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return bool(re.search(r'"title":\s*"[^"]*(Meeting|Call with|Sharing|Huddle|Meet - )', out, re.I))
+
+
+def esc(text):
+    # The notification body is markup (StyledText); a headline is plain text.
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def short(text, n=72):
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def ago(ts, now=None):
+    if not ts:
+        return ""
+    m = int(((now or time.time()) - ts) // 60)
+    return "just now" if m < 1 else f"{m} min ago" if m < 60 else f"{m // 60} h ago" if m < 1440 else f"{m // 1440} d ago"
+
+
+def notify(title, body, click=None):
+    cmd = ["omarchy-notification-send", "--app-name", APP_NAME, "-g", GLYPH, title, body]
+    if click:
+        cmd += ["--exec"] + click
+    if DRY:
+        print("notify: " + json.dumps({"title": title, "body": body, "click": click}, ensure_ascii=False), file=sys.stderr)
+        return
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def alert(new, items, s, st, now):
+    """One notification for the new headlines, if now is a good time. Headlines
+    held back by the hourly limit or a meeting go into the next notification;
+    quiet hours drop them (they wait in the panel as unread, and the digest
+    covers the night). Anything you already saw in the panel is left out."""
+    current = {i["id"]: i for i in items}
+    held = [current[i] for i in st.get("pending", []) if i in current]
+    viewed = load(READ).get("viewedAt", 0)
+    cands = held + [i for i in new if i["id"] not in {h["id"] for h in held}]
+    cands = [i for i in cands if i.get("at") and now - i["at"] <= ALERT_MAX_AGE and i.get("seen", now) >= viewed]
+    if s["notifySearchesOnly"]:
+        cands = [i for i in cands if i["kind"] == "search"]
+    st["pending"] = []
+    if not cands:
+        return "nothing new worth a notification"
+    if not s["notify"]:
+        return "notify is off"
+    if in_quiet(s, now):
+        return "quiet hours"
+    sent = [t for t in st.get("sent", []) if now - t < 3600]
+    st["sent"] = sent
+    if len(sent) >= s["maxPerHour"] or (s["quietWhenBusy"] and busy()):
+        st["pending"] = [i["id"] for i in cands]
+        return ("hourly limit reached" if len(sent) >= s["maxPerHour"] else "in a meeting") + f", holding {len(cands)}"
+    cands.sort(key=lambda i: (i["kind"] != "search", -i["at"]))
+    if len(cands) == 1:
+        it = cands[0]
+        notify(short(it["title"], 160), esc(" · ".join(x for x in (it["source"], it["topic"], ago(it["at"], now)) if x)),
+               [SELF, "open", it["url"]])
+    else:
+        # The toast shows three body lines, so one short line per headline.
+        lines = [f"• {esc(short(i['title'], LINE))}" for i in cands[:BATCH]]
+        notify(f"{len(cands)} new headlines", "\n".join(lines), [SELF, "panel"])
+    st["sent"] = sent + [now]
+    return f"notified about {len(cands)}"
+
+
+def pick_top(items, labels, count):
+    """Round-robin over your searches, then topics (in the order of the settings):
+    newest first in each, today's first."""
+    now = time.time()
+    kinds = {i["topic"]: i.get("kind", "topic") for i in items}
+    order = [l for l in labels if kinds.get(l) == "search"] + [l for l in labels if kinds.get(l) == "topic"]
+    order += [l for l in dict.fromkeys(i["topic"] for i in items) if l not in order]
+    queues = []
+    for label in order:
+        q = [i for i in items if i["topic"] == label]
+        q.sort(key=lambda i: (not (i.get("at") and now - i["at"] < 86400), -i.get("at", 0)))
+        queues.append(q)
+    chosen = []
+    while len(chosen) < count and any(queues):
+        for q in queues:
+            if q and len(chosen) < count:
+                chosen.append(q.pop(0))
+    return chosen
+
+
+def digest(s, st, now, force=False):
+    """The daily digest, once a day at or after `time`. Waits for fresh headlines
+    and for a meeting to end."""
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    if not force:
+        if not s["digest"]:
+            return "digest is off"
+        if st.get("digest") == today:
+            return "already sent today"
+        if minute_of_day(now) < s["timeMin"]:
+            return "not time yet"
+    cache = load(CACHE)
+    if not cache.get("items") or now - cache.get("at", 0) > 3 * 3600:
+        return "waiting for fresh headlines"
+    if s["quietWhenBusy"] and busy():
+        return "in a meeting"
+    top = pick_top(cache["items"], cache.get("topics") or [], s["count"])
+    notify(f"Today's {len(top)} headlines" if len(top) != 1 else "Today's headline",
+           "\n".join(f"• {esc(short(i['title'], LINE))}" for i in top), [SELF, "panel"])
+    st["digest"] = today
+    return f"digest with {len(top)}"
+
+
+# ---------- read state (the panel) ----------
+
+def find_item(ref):
+    for it in load(CACHE).get("items", []):
+        if ref in (it.get("id"), it.get("url")):
+            return it
+    return None
+
+
+def mark_read(ids=None, everything=False, viewed=False):
+    now = int(time.time())
+    with locked("news-read.lock"):
+        r = load(READ)
+        read = r.get("read") if isinstance(r.get("read"), dict) else {}
+        if everything:
+            r["readBefore"], read = now, {}
+        for i in ids or []:
+            read[i] = now
+        if viewed:
+            r["viewedAt"] = now
+        current = {it.get("id") for it in load(CACHE).get("items", [])}
+        r["read"] = {k: v for k, v in read.items() if k in current or now - v < 7 * 86400}
+        save(READ, r)
+
+
+def open_url(url):
+    if not re.match(r"^https?://", url or ""):
+        return
+    if DRY:
+        print(f"open: {url}", file=sys.stderr)
+        return
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def open_ref(ref):
+    it = find_item(ref)
+    open_url(it["url"] if it else ref)
+    if it:
+        mark_read([it["id"]])
+
+
+def open_panel():
+    """From a notification: the bar panel if the widget is on the bar, else the newest story."""
+    if DRY:
+        print(f"panel: omarchy-shell shell summon {PLUGIN_ID}", file=sys.stderr)
+        return
+    try:
+        out = subprocess.run(["omarchy-shell", "shell", "summon", PLUGIN_ID], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    if out.strip() != "ok":   # the shell answers "ok", or "unknown" when the widget is not on a bar
+        items = load(CACHE).get("items", [])
+        if items:
+            open_ref(items[0]["url"])
+
+
+DEFAULT_CONF = {k: DEFAULTS[k] for k in ("topics", "searches", "region", "language", "everyMinutes", "notify",
+                                         "notifySearchesOnly", "maxPerHour", "quietHours", "quietWhenBusy",
+                                         "digest", "time", "count", "perTopic", "maxAgeHours")}
+
+
+def edit():
+    if not os.path.exists(CONF):
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF, "w") as f:
+            json.dump(DEFAULT_CONF, f, indent=2)
+            f.write("\n")
+    os.execvp("omarchy-launch-editor", ["omarchy-launch-editor", CONF])
+
+
+# ---------- commands ----------
+
+def poll(s, force):
+    """Fetch when due (or now with force) and notify. Returns a short report."""
+    now = int(time.time())
+    with locked(wait=force) as lk:
+        if not lk.ok:
+            return {"fetched": False, "why": "another fetch is running"}
+        st = load(SEEN)
+        if not force and not fetch_due(s, st, now):
+            report = {"fetched": False, "why": "not due"}
+        else:
+            data, new = fetch(s, st)
+            report = {"fetched": True, "items": len(data.get("items", [])), "new": len(new), "error": data.get("error", ""),
+                      "alert": alert(new, data.get("items", []), s, st, now) if new or st.get("pending") else "nothing new"}
+        report["digest"] = digest(s, st, now)
+        # Runs every minute: only write when something happened.
+        if report["fetched"] or report["digest"].startswith("digest with"):
+            save(SEEN, st)
+    return report
+
+
+def main(a):
+    cmd = a[0] if a else ""
+    if cmd == "fetch":
+        s = settings()
+        with locked():
+            cache = load(CACHE)
+            # Two panels (one per monitor) or a double press: one fetch is enough.
+            if not (cache.get("at") and 0 <= time.time() - cache.get("tried", cache["at"]) < 20 and not cache.get("error")):
+                st = load(SEEN)
+                cache, _ = fetch(s, st)
+                save(SEEN, st)
+        print(json.dumps(cache, ensure_ascii=False))
+    elif cmd == "list":
+        print(json.dumps(load(CACHE), ensure_ascii=False))
+    elif cmd in ("auto", "poll"):
+        report = poll(settings(), force=cmd == "poll")
+        if cmd == "poll" or DRY:
+            print(json.dumps(report), file=sys.stderr)
+    elif cmd == "daily":
+        s, now = settings(), int(time.time())
+        with locked():
+            st = load(SEEN)
+            if fetch_due(s, st, now):
+                fetch(s, st)
+            why = digest(s, st, now, force=a[1:2] == ["--now"])
+            save(SEEN, st)
+        if DRY:
+            print(json.dumps({"digest": why}), file=sys.stderr)
+    elif cmd == "open" and len(a) > 1:
+        open_ref(a[1])
+    elif cmd == "read" and len(a) > 1:
+        it = find_item(a[1])
+        mark_read([it["id"] if it else a[1]])
+    elif cmd == "readall":
+        mark_read(everything=True, viewed=True)
+    elif cmd == "viewed":
+        mark_read(viewed=True)
+    elif cmd == "panel":
+        open_panel()
+    elif cmd == "edit":
+        edit()
+    elif cmd == "status":
+        s, st, cache, now = settings(), load(SEEN), load(CACHE), int(time.time())
+        print(json.dumps({
+            "settings": {k: v for k, v in s.items() if k not in ("timeMin", "quiet")},
+            "cacheAge": now - cache["at"] if cache.get("at") else None, "items": len(cache.get("items", [])),
+            "error": cache.get("error", ""), "seeded": bool(st.get("seeded")), "seen": len(st.get("seen", {})),
+            "alertsLastHour": len([t for t in st.get("sent", []) if now - t < 3600]), "held": len(st.get("pending", [])),
+            "digestSent": st.get("digest", ""), "quietNow": in_quiet(s, now), "fetchDue": fetch_due(s, st, now),
+        }, indent=2))
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "techspawn.news",
+  "name": "Headlines",
+  "version": "2.0.0",
+  "author": "Raj Shimpi",
+  "license": "MIT",
+  "description": "The latest Google News headlines for the topics and searches you choose, in a bar panel grouped by topic with unread dots and a count on the bar icon. Checks every 15 minutes and sends one notification when new stories appear (quiet at night, during meetings and after a few an hour), plus an optional daily digest. Click a headline to read it in your browser.",
+  "repository": "https://github.com/RajShimpi/omarchy-news",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "Service.qml", "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Headlines",
+    "description": "Latest Google News headlines by topic, with an unread count",
+    "category": "Info",
+    "aliases": ["news", "headlines", "google news", "rss"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
