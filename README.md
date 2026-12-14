@@ -53,13 +53,11 @@ plugin, the first digest comes the next day.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/RajShimpi/omarchy-news
-omarchy plugin enable techspawn.news
-omarchy bar put techspawn.news
+omarchy plugin add https://github.com/RajShimpi/omarchy-news --enable
 ```
 
-The last line adds the bar widget. Without it you still get the
-notifications and the digest.
+That is the whole install: the widget appears in the bar (right side by default;
+`omarchy bar move techspawn.news --section left` moves it).
 
 You can also use **Install plugin** in the Omarchy menu with the repository URL.
 
